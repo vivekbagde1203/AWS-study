@@ -1,0 +1,202 @@
+
+pipeline {
+    agent any
+
+    tools {
+        jdk 'java21'
+        maven 'maven3'
+    }
+
+    triggers {
+        githubPush()
+    }
+
+    options {
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+        timestamps()
+    }
+
+    environment {
+        APP_NAME = 'student-management'
+        IMAGE_TAG = "dev-v1.0.${BUILD_NUMBER}"
+
+        DOCKER_REPO = 'projectdocker1203/student-management'
+
+        CONTAINER_NAME = 'student-management-dev'
+        DOCKER_NETWORK = 'studenthub-net'
+        APP_PORT = '8082'
+    }
+
+    stages {
+
+        stage('Git Checkout') {
+            steps {
+                git branch: 'dev',
+                    url: 'https://github.com/vivekbagde1203/studenthub.git'
+            }
+        }
+
+        stage('Compile Application') {
+            steps {
+                sh 'mvn clean compile'
+            }
+        }
+
+        stage('Test Application') {
+            steps {
+                sh 'mvn test'
+            }
+        }
+
+        stage('Package Application') {
+            steps {
+                sh 'mvn package -DskipTests'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                sh '''
+                    docker build \
+                        -t "${APP_NAME}:${IMAGE_TAG}" .
+                '''
+            }
+        }
+
+        stage('Tag Docker Image') {
+            steps {
+                sh '''
+                    docker tag \
+                        "${APP_NAME}:${IMAGE_TAG}" \
+                        "${DOCKER_REPO}:${IMAGE_TAG}"
+                '''
+            }
+        }
+
+        stage('Push Docker Image') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub',
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_TOKEN'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                        printf '%s' "$DOCKER_TOKEN" | \
+                            docker login \
+                                -u "$DOCKER_USER" \
+                                --password-stdin
+
+                        docker push "${DOCKER_REPO}:${IMAGE_TAG}"
+
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+        stage('Pull Docker Image') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub',
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_TOKEN'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                        printf '%s' "$DOCKER_TOKEN" | \
+                            docker login \
+                                -u "$DOCKER_USER" \
+                                --password-stdin
+
+                        docker pull "${DOCKER_REPO}:${IMAGE_TAG}"
+
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Docker Container') {
+            steps {
+                withCredentials([
+                    string(
+                        credentialsId: 'studenthub-db-password',
+                        variable: 'DB_PASSWORD'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        docker network inspect \
+                            "$DOCKER_NETWORK" >/dev/null
+
+                        docker image inspect \
+                            "${DOCKER_REPO}:${IMAGE_TAG}" >/dev/null
+
+                        if docker container inspect \
+                            "$CONTAINER_NAME" >/dev/null 2>&1
+                        then
+                            docker rm -f "$CONTAINER_NAME"
+                        fi
+
+                        docker run -d \
+                            --name "$CONTAINER_NAME" \
+                            --network "$DOCKER_NETWORK" \
+                            -p "127.0.0.1:${APP_PORT}:8081" \
+                            -e DB_URL=jdbc:postgresql://studenthub-db:5432/studenthub \
+                            -e DB_USERNAME=studenthub \
+                            -e DB_PASSWORD \
+                            "${DOCKER_REPO}:${IMAGE_TAG}"
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+            steps {
+                sh '''
+                    docker ps
+
+                    curl --fail --show-error \
+                        --retry 10 \
+                        --retry-connrefused \
+                        --retry-delay 3 \
+                        --max-time 5 \
+                        "http://127.0.0.1:${APP_PORT}/"
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Application deployed successfully'
+            echo "Published Image: ${DOCKER_REPO}:${IMAGE_TAG}"
+        }
+
+        failure {
+            echo 'Pipeline failed'
+        }
+
+        always {
+            echo 'Pipeline execution completed'
+        }
+    }
+}
